@@ -9,9 +9,13 @@
  *   POST /api/feedback-submit     — post-session feedback (ANONYMOUS, no PII)
  *   POST /api/testimonial-submit  — post-session testimonial (named, opt-in)
  *   POST /api/availability-submit — event availability poll (named, availability.html)
+ *   GET  /work-brain/download     — the newest Work Brain release's zip, fetched from the private repo
  *
  * Required environment variable (Cloudflare → Workers & Pages → Settings → Variables and Secrets):
  *   RESEND_API_KEY  — the Resend API key (re_...)
+ *
+ * WORK_BRAIN_TOKEN — a GitHub fine-grained token, read-only Contents on Nelvo-Hunter/work-brain only.
+ *   Without it /work-brain/download shows a "not available" page and emails NOTIFY_EMAIL.
  *
  * Optional environment variables:
  *   NOTIFY_EMAIL    — destination address (defaults to hunter@nelvo.ca)
@@ -58,6 +62,14 @@ export default {
     if (url.pathname === '/api/ai-night-feedback-submit') {
       if (request.method === 'POST') {
         return handleAiNightFeedbackSubmit(request, env);
+      }
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+
+    // ─── /work-brain/download (the pack, from its private repo) ─
+    if (url.pathname === '/work-brain/download' || url.pathname === '/work-brain/download/') {
+      if (request.method === 'GET' || request.method === 'HEAD') {
+        return handleWorkBrainDownload(request, env, ctx);
       }
       return new Response('Method Not Allowed', { status: 405 });
     }
@@ -819,3 +831,102 @@ function jsonError(message, status) {
     headers: { 'Content-Type': 'application/json' },
   });
 }
+
+// ─────────────────────────────────────────────────────────
+// Work Brain download (Dec 8, 2026)
+// The pack's GitHub repo stays private until launch, so the site hands out the newest
+// release's work-brain.zip (pre-releases included) through a read-only token. Publishing
+// a release on GitHub is all it takes to change what people download.
+// Nothing fails silently: a failed download shows a plain page and emails NOTIFY_EMAIL,
+// at most once an hour per Cloudflare location.
+// ─────────────────────────────────────────────────────────
+const WB_REPO = 'Nelvo-Hunter/work-brain';
+
+async function handleWorkBrainDownload(request, env, ctx) {
+  const fail = (why) => {
+    console.error('Work Brain download failed:', why);
+    ctx.waitUntil(alertWorkBrainDownload(env, why));
+    return new Response(WB_UNAVAILABLE, {
+      status: 503,
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Retry-After': '3600' },
+    });
+  };
+  if (!env.WORK_BRAIN_TOKEN) return fail('WORK_BRAIN_TOKEN is not set in Cloudflare');
+  const gh = {
+    Authorization: `Bearer ${env.WORK_BRAIN_TOKEN}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'nelvo-site',
+  };
+  try {
+    const list = await fetch(`https://api.github.com/repos/${WB_REPO}/releases?per_page=20`, { headers: gh });
+    if (!list.ok) {
+      return fail(`GitHub release list answered ${list.status}` +
+        (list.status === 401 ? ' (the token has expired or was revoked)' : list.status === 404 ? ' (the token cannot see the repo)' : ''));
+    }
+    const releases = (await list.json())
+      .filter((r) => !r.draft && (r.assets || []).some((a) => a.name === 'work-brain.zip'))
+      .sort((a, b) => new Date(b.published_at) - new Date(a.published_at));
+    if (!releases.length) return fail('no published release carries work-brain.zip');
+    const rel = releases[0];
+    const asset = rel.assets.find((a) => a.name === 'work-brain.zip');
+    // GitHub answers with a redirect to a signed file address; follow it without the token.
+    const hop = await fetch(asset.url, { headers: { ...gh, Accept: 'application/octet-stream' }, redirect: 'manual' });
+    const file = hop.status >= 300 && hop.status < 400 && hop.headers.get('Location')
+      ? await fetch(hop.headers.get('Location'))
+      : hop;
+    if (!file.ok) return fail(`the zip of ${rel.tag_name} answered ${file.status}`);
+    const headers = {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': 'attachment; filename="work-brain.zip"',
+      'Cache-Control': 'no-store',
+      'X-Work-Brain-Version': rel.tag_name,
+    };
+    const size = file.headers.get('Content-Length');
+    if (size) headers['Content-Length'] = size;
+    return new Response(request.method === 'HEAD' ? null : file.body, { headers });
+  } catch (err) {
+    return fail(`network error: ${err && err.message ? err.message : err}`);
+  }
+}
+
+async function alertWorkBrainDownload(env, why) {
+  try {
+    const cache = caches.default;
+    const mark = new Request('https://nelvo.ca/__alerts/work-brain-download');
+    if (await cache.match(mark)) return;
+    await cache.put(mark, new Response('sent', { headers: { 'Cache-Control': 'max-age=3600' } }));
+    if (!env.RESEND_API_KEY) return;
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: env.FROM_EMAIL || 'Nelvo Forms <forms@nelvo.ca>',
+        to: env.NOTIFY_EMAIL || 'hunter@nelvo.ca',
+        subject: 'Work Brain download failed on nelvo.ca',
+        html: `<p>Someone tried to download Work Brain from nelvo.ca/work-brain and got the "not available" page.</p>` +
+          `<p><strong>Why:</strong> ${escapeWbHtml(why)}</p>` +
+          `<p>The usual fix is a new read-only GitHub token in Cloudflare (WORK_BRAIN_TOKEN); the steps are in internal-ops/website-infrastructure.md. ` +
+          `You will get at most one of these an hour.</p>`,
+      }),
+    });
+    if (!r.ok) console.error('Resend error (Work Brain download alert):', await r.text());
+  } catch (err) {
+    console.error('Work Brain download alert failed:', err);
+  }
+}
+
+function escapeWbHtml(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+const WB_UNAVAILABLE = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Work Brain &#183; Nelvo</title>
+<style>body{margin:0;background:#FAF8F5;color:#1E3538;font:19px/1.65 Outfit,system-ui,sans-serif;display:grid;place-items:center;min-height:100vh}
+main{max-width:34rem;padding:2rem}h1{font:700 2rem/1.15 "Libre Baskerville",Georgia,serif;margin:0 0 1rem}p{color:#2A474B;margin:0 0 1rem}
+a{color:#9A5125}</style></head>
+<body><main><h1>The download is not available right now</h1>
+<p>Hunter has been told and will have it back soon. Try again later, or email <a href="mailto:hunter@nelvo.ca">hunter@nelvo.ca</a> for a copy.</p>
+<p><a href="/work-brain">Back to the Work Brain guide</a></p></main></body></html>
+`;
